@@ -91,6 +91,9 @@ func install(args []string) error {
 	if err != nil {
 		return fmt.Errorf("system volume: %w", err)
 	}
+	if err := fixTingtingRule(*root); err != nil {
+		return fmt.Errorf("Tingting pronunciation rules: %w", err)
+	}
 
 	// The OS cryptex, where the System volume's System/Cryptexes/OS points.
 	step("cryptex")
@@ -145,6 +148,20 @@ func install(args []string) error {
 }
 
 func step(name string) { fmt.Println("step", name) }
+
+// The Mandarin voice in 24B156 rejects the escape before Y in its Ne-Yo rule.
+func fixTingtingRule(root string) error {
+	path := filepath.Join(root, "System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework/TTSResources/zh-CN/Tingting/Contents/rlst_yosemite_set_mnc.dat")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	bad := []byte(`/Ne-\Yo/`)
+	if !bytes.Contains(data, bad) {
+		return nil
+	}
+	return os.WriteFile(path, bytes.Replace(data, bad, []byte("/Ne-Yo/"), 1), 0o644)
+}
 
 func progressBytes(files, bytes int64) { fmt.Printf("progress %d %d\n", bytes, files) }
 

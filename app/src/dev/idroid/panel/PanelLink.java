@@ -20,8 +20,8 @@ final class PanelLink {
     private static final int FRAME = 0x42464449;  // 'IDFB'
     private static final int POWER = 0x57504449;  // 'IDPW'
     private static final int TOUCH = 0x43544449;  // 'IDTC'
+    private static final int TOUCH_FRAME = 0x46544449;  // 'IDTF'
     private static final int KEY = 0x594B4449;    // 'IDKY'
-    private static final int TIME = 0x4D544449;   // 'IDTM'
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
@@ -41,7 +41,6 @@ final class PanelLink {
     private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
     private volatile Socket socket;
-    private long touchTime;  // the time the server has for the touches that follow
     private Thread reader, writer;
 
     PanelLink(Listener listener) {
@@ -65,16 +64,23 @@ final class PanelLink {
         writer.interrupt();
     }
 
-    /**
-     * A touch change that happened at `nanos` of the monotonic clock (a MotionEvent's time);
-     * 0: now, as the server gets it.
-     */
-    synchronized void touch(long nanos, int finger, int phase, float x, float y) {
-        if (nanos != touchTime) {
-            touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
-        }
+    /** A contact synthesized by Android's back gesture callback, timestamped at arrival. */
+    void touch(int finger, int phase, float x, float y) {
         send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+    }
+
+    void touchFrame(long nanos, int fingers, int changed, int phase, float[] xy) {
+        int count = Integer.bitCount(fingers);
+        if (count == 0) return;
+        ByteBuffer frame = ByteBuffer.allocate(20 + 16 * count).order(ByteOrder.LITTLE_ENDIAN);
+        frame.putInt(TOUCH_FRAME).putInt(count).putLong(nanos).putInt(0);
+        for (int f = 0; f < xy.length / 2; ++f) {
+            int bit = 1 << f;
+            if ((fingers & bit) == 0) continue;
+            int fingerPhase = (changed & bit) != 0 ? phase : MOVE;
+            frame.putInt(f).putInt(fingerPhase).putFloat(xy[2 * f]).putFloat(xy[2 * f + 1]);
+        }
+        send(frame);
     }
 
     void key(int usage, boolean down) {
@@ -96,11 +102,8 @@ final class PanelLink {
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
                 s.setTcpNoDelay(true);
-                synchronized (this) {  // a new server has no time for the touches yet
-                    outgoing.clear();
-                    touchTime = 0;
-                    socket = s;
-                }
+                outgoing.clear();
+                socket = s;
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 listener.onConnection(this, true);

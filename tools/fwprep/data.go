@@ -65,10 +65,26 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	// (SetupDone and friends in com.apple.purplebuddy), so SpringBoard goes to the Home
 	// Screen instead of launching Setup. ForceNoBuddy is the firmware's own switch for the
 	// mini buddies an update would queue. Written every time (the migrators rewrite this file).
-	if err := writePlist(filepath.Join(v, "mobile/Library/Preferences/com.apple.purplebuddy.plist"), map[string]any{
+	prefs := filepath.Join(v, "mobile/Library/Preferences")
+	buddy := filepath.Join(prefs, "com.apple.purplebuddy.plist")
+	setup := map[string]any{
 		"SetupDone": true, "SetupFinishedAllSteps": true, "SetupState": "SetupUsingAssistant", "SetupVersion": 11,
 		"ForceNoBuddy": true, "SetupLastExit": time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), "setupMigratorVersion": 13,
-		"HSA2UpgradeMiniBuddy3Ran": true, "PaymentMiniBuddy4Ran": true, "Language": "en-US", "Locale": "en_US"}); err != nil {
+		"HSA2UpgradeMiniBuddy3Ran": true, "PaymentMiniBuddy4Ran": true}
+	// A fresh restore has no Setup Assistant record. Seed ordinary user preferences
+	// before writing that record so Settings owns language and VoiceOver after setup.
+	if _, err := os.Stat(buddy); os.IsNotExist(err) {
+		if err := updatePreferences(filepath.Join(prefs, ".GlobalPreferences.plist"), map[string]any{
+			"AppleLanguages": []string{"zh-Hans-CN"}, "AppleLocale": "zh_CN"}); err != nil {
+			return err
+		}
+		if err := updatePreferences(filepath.Join(prefs, "com.apple.Accessibility.plist"), map[string]any{
+			"VoiceOverTouchEnabled": true, "ApplicationAccessibilityEnabled": true}); err != nil {
+			return err
+		}
+		setup["Language"], setup["Locale"] = "zh-Hans-CN", "zh_CN"
+	}
+	if err := updatePreferences(buddy, setup); err != nil {
 		return err
 	}
 	// No lock screen: the phone is a window on an Android device, which has its own. With
@@ -108,6 +124,24 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"))
+}
+
+func updatePreferences(path string, changes map[string]any) error {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return writePlist(path, changes)
+	}
+	if err != nil {
+		return err
+	}
+	var prefs map[string]any
+	if _, err := plist.Unmarshal(data, &prefs); err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	for key, value := range changes {
+		prefs[key] = value
+	}
+	return writePlist(path, prefs)
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard

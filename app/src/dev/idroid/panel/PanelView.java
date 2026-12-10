@@ -69,6 +69,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
+    private final float[] touchXY = new float[2 * MAX_FINGERS];
     private boolean waking;            // main thread: the touch under way is the side button
     private volatile String status = "", statusDetail = "";  // none for an ordinary boot
     private PanelLink link;
@@ -377,13 +378,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return android.os.Build.VERSION.SDK_INT >= 34 ? e.getHistoricalEventTimeNanos(h) : e.getHistoricalEventTime(h) * 1000000L;
     }
 
-    private void send(long nanos, int finger, int phase, float px, float py) {
-        float x, y;
+    private void sendSample(MotionEvent e, int history, int phase, int changed) {
+        boolean current = history == e.getHistorySize();
+        int fingers = 0;
         synchronized (lock) {
-            x = (px - screen.left) / screen.width();
-            y = (py - screen.top) / screen.height();
+            for (int i = 0; i < e.getPointerCount(); ++i) {
+                int f = fingerOf(e.getPointerId(i), false);
+                if (f < 0) continue;
+                float px = current ? e.getX(i) : e.getHistoricalX(i, history);
+                float py = current ? e.getY(i) : e.getHistoricalY(i, history);
+                touchXY[2 * f] = (px - screen.left) / screen.width();
+                touchXY[2 * f + 1] = (py - screen.top) / screen.height();
+                fingers |= 1 << f;
+            }
         }
-        link.touch(nanos, finger, phase, Math.max(0f, Math.min(1f, x)), Math.max(0f, Math.min(1f, y)));
+        link.touchFrame(current ? timeOf(e) : timeOf(e, history), fingers, changed, phase, touchXY);
     }
 
     // ---- Android's back ----
@@ -416,7 +425,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         backEnding = false;
         backX = 0f;
         backY = panelY(touchY);
-        link.touch(0, f, PanelLink.DOWN, 0f, backY);  // at the rim: iOS sees a finger come in over the edge
+        link.touch(f, PanelLink.DOWN, 0f, backY);  // at the rim: iOS sees a finger come in over the edge
         backMove(touchX, touchY);
         return true;
     }
@@ -430,7 +439,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         backX = Math.max(0f, Math.min(1f, x));
         backY = panelY(touchY);
-        link.touch(0, backFinger, PanelLink.MOVE, backX, backY);
+        link.touch(backFinger, PanelLink.MOVE, backX, backY);
     }
 
     /**
@@ -448,9 +457,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             postDelayed(() -> {
                 if (backFinger != f || !backHeld()) return;
                 backX = from + (to - from) * step / BACK_END_STEPS;
-                link.touch(0, f, PanelLink.MOVE, backX, backY);
+                link.touch(f, PanelLink.MOVE, backX, backY);
                 if (step == BACK_END_STEPS) {
-                    link.touch(0, f, PanelLink.UP, backX, backY);
+                    link.touch(f, PanelLink.UP, backX, backY);
                     pointerOfFinger[f] = -1;
                     backFinger = -1;
                 }
@@ -509,40 +518,28 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int i = e.getActionIndex();
                 int f = fingerOf(e.getPointerId(i), true);
-                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), e.getY(i));
+                sendSample(e, e.getHistorySize(), PanelLink.DOWN, f < 0 ? 0 : 1 << f);
                 break;
             }
             case MotionEvent.ACTION_MOVE:
                 // Every sample the system batched, so fast swipes keep their shape, each with
                 // its own time and in the order of those: they all arrive in one moment.
-                for (int h = 0; h <= e.getHistorySize(); ++h) {
-                    boolean last = h == e.getHistorySize();
-                    long at = last ? timeOf(e) : timeOf(e, h);
-                    for (int i = 0; i < e.getPointerCount(); ++i) {
-                        int f = fingerOf(e.getPointerId(i), false);
-                        if (f < 0) continue;
-                        if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i));
-                        else send(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h));
-                    }
-                }
+                for (int h = 0; h <= e.getHistorySize(); ++h)
+                    sendSample(e, h, PanelLink.MOVE, 0);
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 int i = e.getActionIndex();
                 int f = fingerOf(e.getPointerId(i), false);
-                if (f >= 0) {
-                    send(timeOf(e), f, PanelLink.UP, e.getX(i), e.getY(i));
-                    pointerOfFinger[f] = -1;
-                }
+                sendSample(e, e.getHistorySize(), PanelLink.UP, f < 0 ? 0 : 1 << f);
+                if (f >= 0) pointerOfFinger[f] = -1;
                 break;
             }
             case MotionEvent.ACTION_CANCEL:
+                sendSample(e, e.getHistorySize(), PanelLink.CANCEL, -1);
                 for (int i = 0; i < e.getPointerCount(); ++i) {
                     int f = fingerOf(e.getPointerId(i), false);
-                    if (f >= 0) {
-                        send(timeOf(e), f, PanelLink.CANCEL, e.getX(i), e.getY(i));
-                        pointerOfFinger[f] = -1;
-                    }
+                    if (f >= 0) pointerOfFinger[f] = -1;
                 }
                 break;
             default:

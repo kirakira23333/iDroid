@@ -13,6 +13,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -47,10 +50,8 @@ final class Gpu {
         File host = new File(libs, "libgpuhost.so");
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
-        new File(dir, "tmp").mkdirs();
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
-            log.delete();
             // The frames go to this app's window through the relay the package carries for a
             // host of another user (the development boot's): for this one it only connects.
             // For debugging, a file gpu-host.args beside the root, one argument a line: the
@@ -60,23 +61,7 @@ final class Gpu {
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
             Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
-            ProcessBuilder b = new ProcessBuilder(cmd)
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            // The library keeps its caches (compiled pipelines) under HOME.
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            Process p = b.start();
-            // It listens once it has its device: a moment where there is one.
-            for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) {
-                    Log.i(TAG, "the GPU's host is up");
-                    return options(c);
-                }
-                Thread.sleep(100);
-            }
-            p.destroy();
+            if (launch(c, cmd, dir, log, false).accelerated) return options(c);
             Log.w(TAG, "the GPU's host did not start (files/gpu-host.log): drawing on the CPU");
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
@@ -84,7 +69,18 @@ final class Gpu {
         return Collections.emptyList();
     }
 
-    enum Probe { YES, NO_HOST, REFUSED }
+    enum Probe {
+        SYSTEM(R.string.gpu_ok, true), TURNIP(R.string.gpu_turnip, true),
+        NO_HOST(R.string.gpu_no_host, false), REFUSED(R.string.gpu_refused, false);
+
+        final int message;
+        final boolean accelerated;
+
+        Probe(int message, boolean accelerated) {
+            this.message = message;
+            this.accelerated = accelerated;
+        }
+    }
 
     /**
      * Can this device's GPU draw for iOS? The host is started as a boot starts it (without
@@ -95,28 +91,71 @@ final class Gpu {
         File host = new File(c.getApplicationInfo().nativeLibraryDir, "libgpuhost.so");
         if (!host.exists()) return Probe.NO_HOST;
         File dir = new File(Kernel.home(c), "gpu"), log = new File(Kernel.home(c), "gpu-probe.log");
-        new File(dir, "tmp").mkdirs();
-        log.delete();
-        Process p = null;
         try {
-            ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            p = b.start();
-            for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) return Probe.YES;
-                Thread.sleep(100);
-            }
-            Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
-            return says(log, "listening on") ? Probe.YES : Probe.REFUSED;
+            return launch(c, java.util.Arrays.asList(host.getPath(), "-v", SOCKET + "-probe"), dir, log, true);
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "the GPU's host did not start", e);
             return Probe.REFUSED;
+        }
+    }
+
+    private static Probe launch(Context c, List<String> cmd, File dir, File log, boolean probe)
+            throws IOException, InterruptedException {
+        File tmp = new File(dir, "tmp");
+        tmp.mkdirs();
+        ProcessBuilder b = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
+        b.environment().put("HOME", dir.getPath());
+        b.environment().put("TMPDIR", tmp.getPath());
+        if (attempt(b, log, probe, false)) return Probe.SYSTEM;
+
+        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
+        if (!new File("/dev/kgsl-3d0").exists() || !new File(libs, "libidroid_turnip.so").isFile())
+            return Probe.REFUSED;
+        File links = turnipDirectory(c, libs);
+        String inherited = b.environment().get("LD_LIBRARY_PATH");
+        b.environment().put("LD_LIBRARY_PATH", links + ":" + libs + (inherited == null ? "" : ":" + inherited));
+        b.environment().put("IDROID_TURNIP_DIR", links.getPath());
+        b.environment().put("IDROID_TURNIP_LIBDIR", libs.getPath());
+        return attempt(b, log, probe, true) ? Probe.TURNIP : Probe.REFUSED;
+    }
+
+    // metal2vulkan tries libvulkan.so.1 first. Android's own libraries need the
+    // complete system libvulkan.so when the graphics host starts.
+    private static synchronized File turnipDirectory(Context c, File libs) throws IOException {
+        String install = new File(c.getApplicationInfo().sourceDir).getParentFile().getName();
+        Path dir = new File(c.getCodeCacheDir(), "turnip-" + install).toPath();
+        Files.createDirectories(dir);
+        Files.deleteIfExists(dir.resolve("libvulkan.so"));
+        Path link = dir.resolve("libvulkan.so.1");
+        if (!Files.exists(link))
+            Files.createSymbolicLink(link, new File(libs, "libidroid_turnip_loader.so").toPath());
+        return dir.toFile();
+    }
+
+    private static boolean attempt(ProcessBuilder b, File log, boolean probe, boolean turnip)
+            throws IOException, InterruptedException {
+        try (OutputStream out = new FileOutputStream(log, turnip)) {
+            out.write((turnip ? "\n[Turnip]\n" : "[System Vulkan]\n").getBytes(StandardCharsets.UTF_8));
+        }
+        long from = log.length();
+        Process p = b.start();
+        boolean ready = false;
+        try {
+            for (int i = 0; i < 150 && p.isAlive(); i++) {
+                String output = outputSince(log, from);
+                if (output.contains("listening on") && (!turnip || output.contains("iDroid Turnip active:"))) {
+                    ready = true;
+                    return true;
+                }
+                Thread.sleep(100);
+            }
+            return false;
         } finally {
-            if (p != null) p.destroy();
+            if (probe || !ready) {
+                p.destroyForcibly();
+                p.waitFor();
+            }
         }
     }
 
@@ -172,13 +211,14 @@ final class Gpu {
         }
     }
 
-    private static boolean says(File log, String what) {
+    private static String outputSince(File log, long from) {
         try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
-            byte[] b = new byte[(int) Math.min(r.length(), 65536)];
+            r.seek(from);
+            byte[] b = new byte[(int) Math.min(r.length() - from, 65536)];
             r.readFully(b);
-            return new String(b, java.nio.charset.StandardCharsets.ISO_8859_1).contains(what);
+            return new String(b, StandardCharsets.ISO_8859_1);
         } catch (IOException e) {
-            return false;
+            return "";
         }
     }
 }

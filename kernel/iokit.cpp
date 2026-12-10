@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -1018,7 +1019,7 @@ struct HidService {
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
-struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct { bool down, from_edge; int source; float x, y; } g_fingers[hostlink::kMaxFingers];
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1151,29 +1152,12 @@ static_assert(sizeof(HidKeyboardEventData) == 32);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
-// A touch becomes what a digitizer driver reports: a hand event (the collection) with one
-// finger event per contact.
-void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
-  if (finger >= 5 || phase > 3) return;
-  auto& f = g_fingers[finger];
-  if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
-  f.x = x < 0 ? 0 : x > 1 ? 1 : x;
-  f.y = y < 0 ? 0 : y > 1 ? 1 : y;
-  f.down = phase < 2;
-  enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kCancel = 1u << 7, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
+enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kCancel = 1u << 7, kFromEdgeTip = 1u << 11 };
+
+// One digitizer hand report per sample, with all contacts at the same instant.
+void report_touches(HidService& d, const uint32_t* changes, uint64_t time_ns) {
   constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
   constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
-  uint32_t change = phase == 1 ? kPosition : (kRange | kTouch);
-  // A contact that begins at the rim of the sensor is a finger coming in over the edge
-  // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
-  // only recognized for touches that began that way. 2 mm of the panel count as the rim.
-  constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
-  // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
-  // recognizers read the flag from each sample, and one that needs some travel before it
-  // begins (the Home gesture from the bottom edge) fails on moves without it.
-  if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
-  if (phase == 3) change |= kCancel;
-  if (f.from_edge) change |= kFromEdgeTip;
   bool any = false;
   for (auto& g : g_fingers) any |= g.down;
 
@@ -1181,26 +1165,25 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     HidEventHeader h;
     HidDigitizerEventData e;
   } __attribute__((packed));
-  Element q[6] = {};
+  Element q[1 + hostlink::kMaxFingers] = {};
   HidEventHeader head{};
-  const uint64_t arrived = mach_time_now();
   head.timestamp = mach_time_of(time_ns);
-  if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, head.timestamp);
   head.sender = g_nodes[d.node].id;
   head.options = kHidOptAbsolute | (any ? kOptRange | kOptTouch : 0);
   HidDigitizerEventData hand{};
   hand.size = sizeof hand;
   hand.type = kDigitizer;
   hand.options = head.options | kOptDisplayIntegrated;
-  hand.x = f.x;
-  hand.y = f.y;
   hand.transducer_type = kHand;
-  hand.event_mask = change & ~kFromEdgeTip;
-  uint32_t n = 1;
-  for (uint32_t k = 0; k < 5; ++k) {
+  uint32_t n = 1, center_count = 0;
+  for (uint32_t k = 0; k < hostlink::kMaxFingers; ++k) {
     auto& g = g_fingers[k];
-    bool changed = k == finger;
-    if (!g.down && !changed) continue;
+    if (!g.down && !changes[k]) continue;
+    if (g.down || !any) {
+      hand.x += g.x;
+      hand.y += g.y;
+      ++center_count;
+    }
     HidDigitizerEventData e{};
     e.size = sizeof e;
     e.type = kDigitizer;
@@ -1211,7 +1194,9 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     e.transducer_index = k + 1;
     e.transducer_type = kFinger;
     e.identity = k + 2;
-    e.event_mask = changed ? change : 0;
+    e.event_mask = changes[k];
+    hand.event_mask |= changes[k];
+    if (changes[k] && g.from_edge) e.event_mask |= kFromEdgeTip;
     e.orientation_type = 2;  // quality: the values the firmware gives a finger event
     e.quality = e.density = e.irregularity = 1.0;
     e.major_radius = e.minor_radius = 5.0;
@@ -1220,10 +1205,58 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     q[n].h.options = e.options;
     q[n++].e = e;
   }
+  hand.x /= center_count;
+  hand.y /= center_count;
+  if ((hand.event_mask & kPosition) && log_on(Log::kFrames)) touches_note(mach_time_now(), head.timestamp);
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
   hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+}
+
+void cancel_touches(HidService& d, uint32_t fingers, uint64_t time_ns) {
+  uint32_t changes[hostlink::kMaxFingers] = {};
+  for (uint32_t i = 0; i < hostlink::kMaxFingers; ++i) {
+    if (fingers & (1u << i)) {
+      g_fingers[i].down = false;
+      changes[i] = kRange | kTouch | kCancel;
+    }
+  }
+  if (fingers) report_touches(d, changes, time_ns);
+}
+
+void touch_from_host(HidService& d, const hostlink::Input& in) {
+  // A new panel can take a slot before the previous connection has closed.
+  uint32_t replaced = 0;
+  for (uint32_t i = 0; i < in.count; ++i) {
+    const auto& c = in.contacts[i];
+    if (c.finger < hostlink::kMaxFingers && c.phase == 0 && g_fingers[c.finger].down)
+      replaced |= 1u << c.finger;
+  }
+  if (replaced) cancel_touches(d, replaced, in.time_ns);
+
+  uint32_t changes[hostlink::kMaxFingers] = {};
+  bool sampled = false;
+  for (uint32_t i = 0; i < in.count; ++i) {
+    const auto& c = in.contacts[i];
+    if (c.finger >= hostlink::kMaxFingers || c.phase > 3) continue;
+    auto& f = g_fingers[c.finger];
+    if (c.phase != 0 && (!f.down || f.source != in.source)) continue;
+    float x = std::clamp(c.x, 0.0f, 1.0f), y = std::clamp(c.y, 0.0f, 1.0f);
+    if (c.phase == 0) {
+      // UIKit tracks contacts that started within 2 mm of the rim until lift.
+      constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+      f.from_edge = x < kRimX || x > 1 - kRimX || y < kRimY || y > 1 - kRimY;
+      f.source = in.source;
+    }
+    if (c.phase == 1) changes[c.finger] = (x != f.x || y != f.y) ? kPosition : 0;
+    else changes[c.finger] = kRange | kTouch | (c.phase == 3 ? kCancel : 0);
+    f.x = x;
+    f.y = y;
+    f.down = c.phase < 2;
+    sampled = true;
+  }
+  if (sampled) report_touches(d, changes, in.time_ns);
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -1253,22 +1286,17 @@ void input_from_host(const hostlink::Input& in) {
     HidService* d = hid_service_for_page(kUsagePageDigitizer);
     if (!d) return;
     if (in.kind == hostlink::Input::kDisconnected) {
-      for (uint32_t i = 0; i < 5; ++i) {
+      uint32_t fingers = 0;
+      for (uint32_t i = 0; i < hostlink::kMaxFingers; ++i) {
         auto& f = g_fingers[i];
-        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+        if (f.down && f.source == in.source) fingers |= 1u << i;
       }
+      cancel_touches(*d, fingers, 0);
       return;
     }
-    if (in.a >= 5) return;
-    auto& f = g_fingers[in.a];
-    if (in.b == 0) {
-      // A new panel may already be taking input while the old connection is closing.
-      if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
-      f.source = in.source;
-    } else if (f.source != in.source) return;
-    touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+    touch_from_host(*d, in);
   } else if (in.kind == hostlink::Input::kKey) {
-    if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+    if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.usage >> 16, in.usage & 0xffff, in.down != 0);
   }
 }
 

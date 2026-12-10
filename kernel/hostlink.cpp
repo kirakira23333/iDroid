@@ -31,6 +31,7 @@ namespace {
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
+constexpr uint32_t kTouchFrameMagic = 0x46544449;  // 'IDTF'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
@@ -63,39 +64,46 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
+bool read_all(int fd, void* dst, size_t n) {
+  auto* p = static_cast<uint8_t*>(dst);
+  while (n) {
+    ssize_t r = recv(fd, p, n, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    p += r;
+    n -= static_cast<size_t>(r);
+  }
+  return true;
+}
+
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
-  uint8_t pkt[20];
-  size_t have = 0;
+  uint32_t pkt[5];
   uint64_t at = 0;  // when the client's touches happened, as it last said
-  while (true) {
-    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
-    have += static_cast<size_t>(r);
-    if (have < sizeof pkt) continue;
-    have = 0;
-    uint32_t magic, w[4];
-    memcpy(&magic, pkt, 4);
-    memcpy(w, pkt + 4, 16);
+  while (read_all(fd, pkt, sizeof pkt)) {
+    uint32_t magic = pkt[0];
+    const uint32_t* w = pkt + 1;
     Input in{};
     in.source = fd;
     if (magic == kTouchMagic) {
       in.kind = Input::kTouch;
-      in.a = w[0];
-      in.b = w[1];
-      memcpy(&in.x, &w[2], 4);
-      memcpy(&in.y, &w[3], 4);
+      in.count = 1;
+      memcpy(in.contacts, w, sizeof(Contact));
       in.time_ns = at;
+    } else if (magic == kTouchFrameMagic) {
+      in.kind = Input::kTouch;
+      in.count = w[0];
+      if (!in.count || in.count > kMaxFingers || !read_all(fd, in.contacts, in.count * sizeof(Contact))) break;
+      memcpy(&in.time_ns, w + 1, sizeof(in.time_ns));
     } else if (magic == kTimeMagic) {
       memcpy(&at, &w[0], 8);
       continue;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;
-      in.a = w[0] << 16 | (w[1] & 0xffff);
-      in.b = w[2];
+      in.usage = w[0] << 16 | (w[1] & 0xffff);
+      in.down = w[2];
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;

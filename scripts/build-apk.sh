@@ -49,10 +49,13 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
   "$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
+  python3 scripts/build-turnip.py "$NDK"
+  cp build/turnip/libidroid_turnip*.so "$O/lib/arm64-v8a/"
   mkdir -p "$O/assets/gpu"
+  cp build/turnip/NOTICE.txt "$O/assets/gpu/Turnip-NOTICE.txt"
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
-    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu)
+    lib/arm64-v8a/libreims_vgpu_compile.so lib/arm64-v8a/libidroid_turnip*.so assets/gpu)
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
 fi
@@ -75,6 +78,7 @@ if command -v go >/dev/null; then
       if [ -n "$lic" ]; then cat "$lic"; else echo "(no license file: https://pkg.go.dev/$mod@$ver)"; fi
       echo
     done
+    if [ -f "$O/assets/gpu/Turnip-NOTICE.txt" ]; then cat "$O/assets/gpu/Turnip-NOTICE.txt"; fi
   } > "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
 else
