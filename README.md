@@ -1,5 +1,7 @@
 # iDroid
 
+本分支在上游 [iDroid](https://github.com/tiann/iDroid) 的基础上补充了中文旁白（VoiceOver）支持。
+
 iDroid runs the user space of an unmodified iOS firmware on Android: launchd, about two
 hundred daemons, backboardd and SpringBoard, up to the Home Screen. The firmware's code
 runs natively on the Android device's arm64 CPU, inside an ordinary app, without root.
@@ -53,7 +55,7 @@ from Apple's servers onto the device. Website: [idroid.run](https://idroid.run/)
 
 ## Getting started
 
-Download the latest `iDroid-*.apk` from [Releases](https://github.com/tiann/iDroid/releases)
+Download the latest `iDroid-*.apk` from [Releases](https://github.com/kirakira23333/iDroid/releases)
 (built with hardware rendering), install it and open it. Until the device is set up, the
 app opens a first-run guide (`SetupActivity`) that:
 
