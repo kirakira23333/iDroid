@@ -78,17 +78,17 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if watch {
 		setup["Language"], setup["Locale"] = "en-US", "en_US"
 	} else if _, err := os.Stat(buddy); os.IsNotExist(err) {
-		if err := updatePreferences(filepath.Join(prefs, ".GlobalPreferences.plist"), map[string]any{
+		if err := mergePlist(filepath.Join(prefs, ".GlobalPreferences.plist"), map[string]any{
 			"AppleLanguages": []string{"zh-Hans-CN"}, "AppleLocale": "zh_CN"}); err != nil {
 			return err
 		}
-		if err := updatePreferences(filepath.Join(prefs, "com.apple.Accessibility.plist"), map[string]any{
+		if err := mergePlist(filepath.Join(prefs, "com.apple.Accessibility.plist"), map[string]any{
 			"VoiceOverTouchEnabled": true, "ApplicationAccessibilityEnabled": true}); err != nil {
 			return err
 		}
 		setup["Language"], setup["Locale"] = "zh-Hans-CN", "zh_CN"
 	}
-	if err := updatePreferences(buddy, setup); err != nil {
+	if err := mergePlist(buddy, setup); err != nil {
 		return err
 	}
 	// A watch's setup is pairing with a phone, which there is none of here. ForceNoBuddy in
@@ -138,24 +138,6 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), watch)
-}
-
-func updatePreferences(path string, changes map[string]any) error {
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return writePlist(path, changes)
-	}
-	if err != nil {
-		return err
-	}
-	var prefs map[string]any
-	if _, err := plist.Unmarshal(data, &prefs); err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	for key, value := range changes {
-		prefs[key] = value
-	}
-	return writePlist(path, prefs)
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -370,7 +352,14 @@ func dataCmd(args []string) error {
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	lockscreen := fl.Bool("lockscreen", false, "keep the phone's lock screen")
 	fl.Parse(args)
-	if *root == "" || *ikernel == "" || fl.NArg() != 0 {
+	if *root == "" || fl.NArg() != 0 {
+		usage()
+	}
+	if b, err := os.ReadFile(filepath.Join(*root, "System/Library/CoreServices/SystemVersion.plist")); err == nil &&
+		bytes.Contains(b, []byte("macOS")) {
+		return prepareMacOSData(*root)
+	}
+	if *ikernel == "" {
 		usage()
 	}
 	return prepareData(*root, *ikernel, *lockscreen)
