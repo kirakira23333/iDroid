@@ -160,7 +160,7 @@ func TestDNSJob(t *testing.T) {
 // v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
 // the App Store's daemons, and v15 duetexpertd and mobileassetd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v8-voiceover\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -207,8 +207,11 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		"com.apple.photoanalysisd", "com.apple.siriactionsd", "com.apple.linkd",
 		"com.apple.intelligentroutingd", "com.apple.generativeexperiencesd",
 		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
-		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd",
+		"com.apple.jetpackassetd", "com.apple.duetexpertd",
 	}
+	// VoiceOver keeps the firmware's original startup settings for mobileassetd.
+	const assets = "com.apple.mobileassetd"
+	restored := append(onDemand, assets)
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	original := map[string]any{
 		chronodKey: map[string]any{
@@ -216,7 +219,7 @@ func repruneOldRoot(t *testing.T, stamp string) {
 			"MachServices": map[string]any{"com.apple.chronoservices": true}},
 	}
 	overrides := map[string]any{"com.apple.chronod": true, "com.example.kept": true}
-	for _, label := range onDemand {
+	for _, label := range restored {
 		original[jobKey(label)] = map[string]any{
 			"Label": label, "MachServices": map[string]any{label + ".example": true},
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
@@ -258,6 +261,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
+	if got, want := jobs[jobKey(assets)], original[jobKey(assets)]; !reflect.DeepEqual(got, want) {
+		t.Errorf("%s job = %#v, want original job %#v", assets, got, want)
+	}
 	for _, label := range onDemand {
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
 		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
@@ -281,7 +287,7 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if _, ok := disabled["com.apple.chronod"]; ok {
 		t.Error("chronod still in disabled.plist")
 	}
-	for _, label := range onDemand {
+	for _, label := range restored {
 		if _, ok := disabled[label]; ok {
 			t.Errorf("%s still in disabled.plist", label)
 		}
