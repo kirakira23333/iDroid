@@ -3306,7 +3306,7 @@ void report_touches(HidService& d, const uint32_t* changes, uint64_t time_ns) {
     e.identity = k + 2;
     e.event_mask = changes[k];
     hand.event_mask |= changes[k];
-    if (changes[k] && g.from_edge) e.event_mask |= kFromEdgeTip;
+    if (g.from_edge) e.event_mask |= kFromEdgeTip;
     e.orientation_type = 2;  // quality: the values the firmware gives a finger event
     e.quality = e.density = e.irregularity = 1.0;
     e.major_radius = e.minor_radius = 5.0;
@@ -3349,7 +3349,7 @@ void touch_from_host(HidService& d, const hostlink::Input& in) {
   if (replaced) cancel_touches(d, replaced, in.time_ns);
 
   uint32_t changes[hostlink::kMaxFingers] = {};
-  bool sampled = false;
+  uint32_t any_change = 0;
   for (uint32_t i = 0; i < in.count; ++i) {
     const auto& c = in.contacts[i];
     if (c.finger >= hostlink::kMaxFingers || c.phase > 3) continue;
@@ -3364,14 +3364,15 @@ void touch_from_host(HidService& d, const hostlink::Input& in) {
       f.from_edge = x < kRimX || x > 1 - kRimX || y < kRimY || y > 1 - kRimY;
       f.source = in.source;
     }
-    if (c.phase == 1) changes[c.finger] = (x != f.x || y != f.y) ? kPosition : 0;
-    else changes[c.finger] = kRange | kTouch | (c.phase == 3 ? kCancel : 0);
+    uint32_t ch = c.phase == 1 ? ((x != f.x || y != f.y) ? kPosition : 0)
+                               : (kRange | kTouch | (c.phase == 3 ? kCancel : 0));
+    changes[c.finger] |= ch;
+    any_change |= ch;
     f.x = x;
     f.y = y;
     f.down = c.phase < 2;
-    sampled = true;
   }
-  if (sampled) report_touches(d, changes, in.time_ns);
+  if (any_change) report_touches(d, changes, in.time_ns);
 }
 
 // Apple Pencil stylus digitizer event (transducer_type = 0, orientation_type = 1 Polar).
