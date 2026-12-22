@@ -469,7 +469,8 @@ jobs:
 
   guest-build:
     needs: [plan, guest-kept]
-    if: needs.plan.outputs.guest == 'true' && needs.guest-kept.outputs.hit != 'true'
+    # Disabled on this fork because hosted xcode-27 runners are frequently unavailable.
+    if: false
     runs-on: xcode-27
     timeout-minutes: 20
     steps:
@@ -500,10 +501,11 @@ jobs:
 
   guest:
     needs: [plan, build-ikernel, guest-kept, guest-build]
-    # guest-build skipped is the kept programs found; without this a skipped need skips this.
+    # Run guest tests only when prebuilt guest binaries are cached (guest-build is disabled).
     if: >-
       !cancelled() && needs.plan.outputs.guest == 'true'
       && needs.build-ikernel.result == 'success' && needs.guest-kept.result == 'success'
+      && needs.guest-kept.outputs.hit == 'true'
       && (needs.guest-build.result == 'success' || needs.guest-build.result == 'skipped')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
