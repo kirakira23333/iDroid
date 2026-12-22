@@ -350,6 +350,9 @@ public final class MainActivity extends Activity {
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
             syncMacDisplay();
+        } else if (device == Device.HOMEVIEW) {
+            // Rotate the host window with Android, respecting the user's rotation lock.
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER);
         } else if (tv) {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         } else if (watch) {
@@ -387,7 +390,8 @@ public final class MainActivity extends Activity {
             if (device == Device.PAD) {
                 voiceOver = new VoiceOver(this, panel);
                 content = panel.withZoomButton();
-            } else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
+            } else if (device == Device.HOMEVIEW) content = panel.withZoomButton();
+            else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
         }
         root.addView(content, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
