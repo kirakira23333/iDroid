@@ -171,7 +171,7 @@ func TestDNSJob(t *testing.T) {
 // v29 still removed corespeechd and disabled its Mach services. v30 still disabled gamepolicyd.
 // v36 disabled the DeviceConfiguration services.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v8-voiceover\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v16-voiceover\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v35-voiceover\n", "p1-2-v36\n", "p1-2-v36-noapp\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v8-voiceover\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v16-voiceover\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v35-voiceover\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37-voiceover\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -265,7 +265,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		"com.apple.photoanalysisd", "com.apple.siriactionsd", "com.apple.linkd",
 		"com.apple.intelligentroutingd", "com.apple.generativeexperiencesd",
 		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
-		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd",
+		"com.apple.jetpackassetd", "com.apple.duetexpertd",
 		"com.apple.cloudd", "com.apple.apsd", "com.apple.appleaccountd",
 		"com.apple.appleidsetupd", "com.apple.akd", "com.apple.cdpd",
 		"com.apple.followupd", "com.apple.adid", "com.apple.ctkd",
@@ -278,6 +278,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		"com.apple.biomed", "com.apple.searchd", "com.apple.spotlight.IndexAgent",
 		"com.apple.accessoryd",
 	}
+	// VoiceOver keeps the firmware's original startup settings for mobileassetd.
+	const assets = "com.apple.mobileassetd"
+	restored := append(onDemand, assets)
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	weather := map[string]any{
 		"Label":        "com.apple.weatherd",
@@ -294,7 +297,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			"MachServices": map[string]any{"com.apple.chronoservices": true}},
 	}
 	overrides := map[string]any{"com.apple.chronod": true, "com.example.kept": true}
-	for _, label := range onDemand {
+	for _, label := range restored {
 		original[jobKey(label)] = map[string]any{
 			"Label": label, "MachServices": map[string]any{label + ".example": true},
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
@@ -392,6 +395,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
+	if got, want := jobs[jobKey(assets)], original[jobKey(assets)]; !reflect.DeepEqual(got, want) {
+		t.Errorf("%s job = %#v, want original job %#v", assets, got, want)
+	}
 	if got := jobs[jobKey("com.apple.weatherd")]; !reflect.DeepEqual(got, weather) {
 		t.Errorf("weatherd job = %#v, want original events and Mach services", got)
 	}
@@ -437,7 +443,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if _, ok := disabled["com.apple.chronod"]; ok {
 		t.Error("chronod still in disabled.plist")
 	}
-	for _, label := range onDemand {
+	for _, label := range restored {
 		if _, ok := disabled[label]; ok {
 			t.Errorf("%s still in disabled.plist", label)
 		}

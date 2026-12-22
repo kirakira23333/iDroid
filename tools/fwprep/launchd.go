@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v37-voiceover\n"
+const launchdPruneVersion = "p1-2-v37-voiceover2\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -241,9 +241,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
 
-	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.AccessibilityUIServer",
-	"com.apple.accessibility.axassetsd",
+	// Spotlight / Background indexers.
 	"com.apple.corespotlightservice",
 	// Aborts immediately with ENODEV (FileIndexerDaemon.swift:638) after probing unsupported
 	// APFS/HFS volume fsctls and EndpointSecurity, crash-looping 20+ times during boot once
@@ -462,6 +460,9 @@ var launchdStartupLabels = map[string]bool{
 // RunAtLoad/KeepAlive/LaunchEvents preserved). Includes hardware-adjacent daemons whose
 // clients spin-loop or stall backboardd if disabled or deferred.
 var launchdCoreKeepLabels = map[string]bool{
+	"com.apple.AccessibilityUIServer":          true,
+	"com.apple.accessibility.axassetsd":        true,
+	"com.apple.mobileassetd":                   true,
 	"com.apple.SpringBoard":                    true,
 	"com.apple.backboardd":                     true,
 	"com.apple.runningboardd":                  true,

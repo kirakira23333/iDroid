@@ -3287,7 +3287,7 @@ std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
 struct Finger { bool down, from_edge; int source; float x, y; };
-Finger g_fingers[5], g_car_fingers[5];
+Finger g_fingers[hostlink::kMaxFingers], g_car_fingers[hostlink::kMaxFingers];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
   bool down[2];
@@ -3426,8 +3426,133 @@ static_assert(sizeof(HidButtonEventData) == 32);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
+enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kCancel = 1u << 7, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
+
+// One digitizer hand report per sample, with all contacts at the same instant.
+void report_touches(HidService& d, const uint32_t* changes, uint64_t time_ns) {
+  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
+  // IOHIDEventOptionIsCollection (IOHIDFamily's IOHIDEventTypes.h, also observed
+  // by setting DigitizerCollection in macOS 26B131). Without it, macOS uses the
+  // parent as a single contact and ignores the identities of its finger children.
+  constexpr uint32_t kOptCollection = 1u << 1;
+  constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
+  const bool mac = identity::mac();
+  bool any = false, has_pos = false;
+  for (uint32_t k = 0; k < hostlink::kMaxFingers; ++k) {
+    any |= g_fingers[k].down;
+    has_pos |= (changes[k] & kPosition) != 0;
+  }
+
+  struct Element {
+    HidEventHeader h;
+    HidDigitizerEventData e;
+  } __attribute__((packed));
+  Element q[1 + hostlink::kMaxFingers] = {};
+  HidEventHeader head{};
+  const bool trace_move = has_pos && log_on(Log::kFrames);
+  const uint64_t arrived = trace_move ? commpage::absolute_time() : 0;
+  head.timestamp = mach_time_of(d.input_time, time_ns);
+  if (trace_move) touches_note(arrived, head.timestamp);
+  head.sender = g_nodes[d.node].id;
+  head.options = kHidOptAbsolute | (any ? kOptRange | kOptTouch : 0);
+  HidDigitizerEventData hand{};
+  hand.size = sizeof hand;
+  hand.type = kDigitizer;
+  hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
+  hand.transducer_type = kHand;
+  uint32_t n = 1, center_count = 0;
+  double sum_x = 0.0, sum_y = 0.0;
+  for (uint32_t k = 0; k < hostlink::kMaxFingers; ++k) {
+    auto& g = g_fingers[k];
+    if (!g.down && !changes[k]) continue;
+    if (g.down || !any) {
+      sum_x += g.x;
+      sum_y += g.y;
+      ++center_count;
+    }
+    HidDigitizerEventData e{};
+    e.size = sizeof e;
+    e.type = kDigitizer;
+    e.options = kHidOptAbsolute | (g.down ? kOptRange | kOptTouch : 0);
+    e.depth = 1;
+    e.x = g.x;
+    e.y = g.y;
+    e.transducer_index = k + 1;
+    e.transducer_type = kFinger;
+    e.identity = k + 2;
+    e.event_mask = changes[k];
+    hand.event_mask |= changes[k];
+    if (g.from_edge) e.event_mask |= kFromEdgeTip;
+    e.orientation_type = 2;  // quality: the values the firmware gives a finger event
+    e.quality = e.density = e.irregularity = 1.0;
+    e.major_radius = e.minor_radius = 5.0;
+    hand.child_event_mask |= e.event_mask;
+    q[n].h = head;
+    q[n].h.options = e.options;
+    q[n++].e = e;
+  }
+  if (center_count > 0) {
+    hand.x = sum_x / center_count;
+    hand.y = sum_y / center_count;
+  }
+  q[0].h = head;
+  q[0].e = hand;
+  for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
+  hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+}
+
+void cancel_touches(HidService& d, uint32_t fingers, uint64_t time_ns) {
+  uint32_t changes[hostlink::kMaxFingers] = {};
+  for (uint32_t i = 0; i < hostlink::kMaxFingers; ++i) {
+    if (fingers & (1u << i)) {
+      if (i == 0 && g_fingers[0].down) home_cores::end();
+      g_fingers[i].down = false;
+      changes[i] = kRange | kTouch | kCancel;
+    }
+  }
+  if (fingers) report_touches(d, changes, time_ns);
+}
+
+void touch_from_host(HidService& d, const hostlink::Input& in) {
+  if (!in.count) return;
+  // A new panel can take a slot before the previous connection has closed.
+  uint32_t replaced = 0;
+  for (uint32_t i = 0; i < in.count; ++i) {
+    const auto& c = in.contacts[i];
+    if (c.finger < hostlink::kMaxFingers && c.phase == 0 && g_fingers[c.finger].down)
+      replaced |= 1u << c.finger;
+  }
+  if (replaced) cancel_touches(d, replaced, in.time_ns);
+
+  uint32_t changes[hostlink::kMaxFingers] = {};
+  uint32_t any_change = 0;
+  for (uint32_t i = 0; i < in.count; ++i) {
+    const auto& c = in.contacts[i];
+    if (c.finger >= hostlink::kMaxFingers || c.phase > 3) continue;
+    auto& f = g_fingers[c.finger];
+    if (c.phase != 0 && (!f.down || f.source != in.source)) continue;
+    if (!c.finger && c.phase == 0) home_cores::begin();
+    if (!c.finger && c.phase >= 2) home_cores::end();
+    float x = std::clamp(c.x, 0.0f, 1.0f), y = std::clamp(c.y, 0.0f, 1.0f);
+    if (c.phase == 0) {
+      // UIKit tracks contacts that started within 2 mm of the rim until lift.
+      const float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+      f.from_edge = x < kRimX || x > 1 - kRimX || y < kRimY || y > 1 - kRimY;
+      f.source = in.source;
+    }
+    uint32_t ch = c.phase == 1 ? ((x != f.x || y != f.y) ? kPosition : 0)
+                               : (kRange | kTouch | (c.phase == 3 ? kCancel : 0));
+    changes[c.finger] |= ch;
+    any_change |= ch;
+    f.x = x;
+    f.y = y;
+    f.down = c.phase < 2;
+  }
+  if (any_change) report_touches(d, changes, in.time_ns);
+}
+
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
-// finger event per contact.
+// finger event per contact (used by CarPlay external touch).
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
   const bool car = g_nodes[d.node].car_touch;
   if (finger >= (car ? 2u : 5u) || phase > 3) return;
@@ -4728,10 +4853,12 @@ void input_from_host(const hostlink::Input& in) {
     for (auto& m : g_mice) hotplug_device(m, in.source, nullptr);
     for (auto& pad : g_gamepads) hotplug_device(pad, in.source, nullptr);
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
-      for (uint32_t i = 0; i < 5; ++i) {
+      uint32_t fingers = 0;
+      for (uint32_t i = 0; i < hostlink::kMaxFingers; ++i) {
         auto& f = g_fingers[i];
-        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+        if (f.down && f.source == in.source) fingers |= 1u << i;
       }
+      cancel_touches(*d, fingers, 0);
     }
     bool release = false;
     if (g_trackpad.source == in.source) {
@@ -4768,14 +4895,8 @@ void input_from_host(const hostlink::Input& in) {
     HidService* d = in.kind == hostlink::Input::kTouch
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
     if (d) {
-      if (!d->queue || !d->notify_port || in.a >= 5) return;
-      auto& f = g_fingers[in.a];
-      if (in.b == 0) {
-        // A new panel may already be taking input while the old connection is closing.
-        if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
-        f.source = in.source;
-      } else if (f.source != in.source) return;
-      touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+      if (!d->queue || !d->notify_port) return;
+      touch_from_host(*d, in);
     } else {
       if (in.kind == hostlink::Input::kTouch) {
         // The registry, not client open order, decides whether direct touches can fall back.
@@ -4785,10 +4906,7 @@ void input_from_host(const hostlink::Input& in) {
       }
       HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
       // Relative trackpad: tap-to-click, drag, two-finger right-click and scroll.
-      if (!p || in.a > 1) return;
-      const uint32_t fi = in.a;
-      const float cx = in.x < 0 ? 0 : in.x > 1 ? 1 : in.x;
-      const float cy = in.y < 0 ? 0 : in.y > 1 ? 1 : in.y;
+      if (!p) return;
       auto rotate_delta = [](double raw_dx, double raw_dy, double* out_dx, double* out_dy) {
         if (g_touch_rotate == 90) { *out_dx = -raw_dy; *out_dy = raw_dx; }
         else if (g_touch_rotate == 180) { *out_dx = -raw_dx; *out_dy = -raw_dy; }
@@ -4808,111 +4926,122 @@ void input_from_host(const hostlink::Input& in) {
                      mach_time_of(p->input_time, g_trackpad.sample_ns));
         g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
       };
-      if (in.b == 0) {  // finger down
-        if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
-          // The first contact of a scroll can look like the second tap of
-          // a drag. Wait for motion before pressing the primary button.
-          g_trackpad.tap_drag = fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
-                                when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL;
-          g_trackpad.down_ns = when;
-          g_trackpad.source = in.source;
-          g_trackpad.moved = false;
-          g_trackpad.two_finger = false;
-          g_trackpad.dragging = false;
-          g_trackpad.pending = false;
-        } else if (g_trackpad.source != in.source) {
-          return;
-        } else {
-          if (g_trackpad.dragging) {
+      auto apply_trackpad = [&](uint32_t fi, uint32_t phase, float rx, float ry) {
+        if (fi > 1) return;
+        const float cx = rx < 0 ? 0 : rx > 1 ? 1 : rx;
+        const float cy = ry < 0 ? 0 : ry > 1 ? 1 : ry;
+        if (phase == 0) {  // finger down
+          if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
+            // The first contact of a scroll can look like the second tap of
+            // a drag. Wait for motion before pressing the primary button.
+            g_trackpad.tap_drag = fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
+                                  when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL;
+            g_trackpad.down_ns = when;
+            g_trackpad.source = in.source;
+            g_trackpad.moved = false;
+            g_trackpad.two_finger = false;
             g_trackpad.dragging = false;
-            pointer_from_host(*p, 0.0, 0.0, in.time_ns);
-          }
-          g_trackpad.two_finger = true;
-          g_trackpad.scrolling = false;
-          g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
-        }
-        g_trackpad.start_x[fi] = cx;
-        g_trackpad.start_y[fi] = cy;
-        g_trackpad.down[fi] = true;
-        g_trackpad.last_x[fi] = cx;
-        g_trackpad.last_y[fi] = cy;
-      } else if (!g_trackpad.down[fi] || g_trackpad.source != in.source) {
-        return;
-      } else if (in.b == 1) {  // finger move
-        const double raw_dx = static_cast<double>(cx - g_trackpad.last_x[fi]) * kPanelWidth;
-        const double raw_dy = static_cast<double>(cy - g_trackpad.last_y[fi]) * kPanelHeight;
-        g_trackpad.last_x[fi] = cx;
-        g_trackpad.last_y[fi] = cy;
-        double dx = 0.0, dy = 0.0;
-        rotate_delta(raw_dx, raw_dy, &dx, &dy);
-        if (g_trackpad.two_finger) {
-          if (!g_trackpad.down[1 - fi]) return;
-          // Opposing fingers can move far without moving their midpoint.
-          // Suppress tap-to-click independently of the scroll threshold.
-          const double tx = (cx - g_trackpad.start_x[fi]) * kPanelWidth;
-          const double ty = (cy - g_trackpad.start_y[fi]) * kPanelHeight;
-          if (tx * tx + ty * ty > 8 * 8) g_trackpad.moved = true;
-
-          // PanelView gives both contacts in a sample the same timestamp.
-          // Decide on the combined movement, also accepting a client that
-          // sends only the changed contact (flush at next sample or lift).
-          if (g_trackpad.pending && (g_trackpad.sample_ns != in.time_ns || g_trackpad.pending_finger == fi))
-            finish_sample();
-          g_trackpad.scroll_x += dx * 0.5;
-          g_trackpad.scroll_y += dy * 0.5;
-          if (g_trackpad.pending) {
-            finish_sample();
+            g_trackpad.pending = false;
+          } else if (g_trackpad.source != in.source) {
+            return;
           } else {
-            g_trackpad.pending = true;
-            g_trackpad.pending_finger = fi;
-            g_trackpad.sample_ns = in.time_ns;
-            // Without IDTM each contact is a separate arrival.
-            if (!in.time_ns) finish_sample();
-          }
-          return;
-        }
-        if (fi == 0 && !g_trackpad.moved) {
-          const double tx = static_cast<double>(cx - g_trackpad.start_x[fi]) * kPanelWidth;
-          const double ty = static_cast<double>(cy - g_trackpad.start_y[fi]) * kPanelHeight;
-          if (tx * tx + ty * ty <= 64.0) {
-            if (g_trackpad.tap_drag) return;
-          } else {
-            // Start a tap-and-drag at the click, including the withheld motion.
-            if (g_trackpad.tap_drag) rotate_delta(tx, ty, &dx, &dy);
-            // A title bar can consume tap-and-drag as a double click. Start a
-            // single press only when a stationary hold turns into motion.
-            if (g_trackpad.tap_drag ||
-                (when >= g_trackpad.down_ns && when - g_trackpad.down_ns >= 350'000'000ULL)) {
-              g_trackpad.dragging = true;
+            if (g_trackpad.dragging) {
+              g_trackpad.dragging = false;
               pointer_from_host(*p, 0.0, 0.0, in.time_ns);
             }
-            g_trackpad.moved = true;
+            g_trackpad.two_finger = true;
+            g_trackpad.scrolling = false;
+            g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
+          }
+          g_trackpad.start_x[fi] = cx;
+          g_trackpad.start_y[fi] = cy;
+          g_trackpad.down[fi] = true;
+          g_trackpad.last_x[fi] = cx;
+          g_trackpad.last_y[fi] = cy;
+        } else if (!g_trackpad.down[fi] || g_trackpad.source != in.source) {
+          return;
+        } else if (phase == 1) {  // finger move
+          const double raw_dx = static_cast<double>(cx - g_trackpad.last_x[fi]) * kPanelWidth;
+          const double raw_dy = static_cast<double>(cy - g_trackpad.last_y[fi]) * kPanelHeight;
+          g_trackpad.last_x[fi] = cx;
+          g_trackpad.last_y[fi] = cy;
+          double dx = 0.0, dy = 0.0;
+          rotate_delta(raw_dx, raw_dy, &dx, &dy);
+          if (g_trackpad.two_finger) {
+            if (!g_trackpad.down[1 - fi]) return;
+            // Opposing fingers can move far without moving their midpoint.
+            // Suppress tap-to-click independently of the scroll threshold.
+            const double tx = (cx - g_trackpad.start_x[fi]) * kPanelWidth;
+            const double ty = (cy - g_trackpad.start_y[fi]) * kPanelHeight;
+            if (tx * tx + ty * ty > 8 * 8) g_trackpad.moved = true;
+
+            // PanelView gives both contacts in a sample the same timestamp.
+            // Decide on the combined movement, also accepting a client that
+            // sends only the changed contact (flush at next sample or lift).
+            if (g_trackpad.pending && (g_trackpad.sample_ns != in.time_ns || g_trackpad.pending_finger == fi))
+              finish_sample();
+            g_trackpad.scroll_x += dx * 0.5;
+            g_trackpad.scroll_y += dy * 0.5;
+            if (g_trackpad.pending) {
+              finish_sample();
+            } else {
+              g_trackpad.pending = true;
+              g_trackpad.pending_finger = fi;
+              g_trackpad.sample_ns = in.time_ns;
+              // Without IDTM each contact is a separate arrival.
+              if (!in.time_ns) finish_sample();
+            }
+            return;
+          }
+          if (fi == 0 && !g_trackpad.moved) {
+            const double tx = static_cast<double>(cx - g_trackpad.start_x[fi]) * kPanelWidth;
+            const double ty = static_cast<double>(cy - g_trackpad.start_y[fi]) * kPanelHeight;
+            if (tx * tx + ty * ty <= 64.0) {
+              if (g_trackpad.tap_drag) return;
+            } else {
+              // Start a tap-and-drag at the click, including the withheld motion.
+              if (g_trackpad.tap_drag) rotate_delta(tx, ty, &dx, &dy);
+              // A title bar can consume tap-and-drag as a double click. Start a
+              // single press only when a stationary hold turns into motion.
+              if (g_trackpad.tap_drag ||
+                  (when >= g_trackpad.down_ns && when - g_trackpad.down_ns >= 350'000'000ULL)) {
+                g_trackpad.dragging = true;
+                pointer_from_host(*p, 0.0, 0.0, in.time_ns);
+              }
+              g_trackpad.moved = true;
+            }
+          }
+          if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
+            pointer_from_host(*p, dx * 0.85, dy * 0.85, in.time_ns);
+          }
+        } else {  // finger up / cancel
+          if (g_trackpad.pending && phase == 2) finish_sample();
+          g_trackpad.pending = false;
+          if (phase == 3) g_trackpad.moved = true;  // a later up cannot complete a cancelled tap
+          g_trackpad.down[fi] = false;
+          if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
+            const bool tap = (phase == 2 && !g_trackpad.moved);
+            if (g_trackpad.dragging) {
+              g_trackpad.dragging = false;
+              pointer_from_host(*p, 0.0, 0.0, in.time_ns);
+              g_trackpad.last_tap_ns = 0;
+            } else if (tap) {
+              const uint32_t btn = g_trackpad.two_finger ? 2 : 1;
+              pointer_from_host(*p, 0.0, 0.0, in.time_ns, false, btn);
+              pointer_from_host(*p, 0.0, 0.0, in.time_ns);
+              g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : when;
+            } else {
+              g_trackpad.last_tap_ns = 0;
+            }
+            g_trackpad.two_finger = false;
           }
         }
-        if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
-          pointer_from_host(*p, dx * 0.85, dy * 0.85, in.time_ns);
-        }
-      } else {  // finger up / cancel
-        if (g_trackpad.pending && in.b == 2) finish_sample();
-        g_trackpad.pending = false;
-        if (in.b == 3) g_trackpad.moved = true;  // a later up cannot complete a cancelled tap
-        g_trackpad.down[fi] = false;
-        if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
-          const bool tap = (in.b == 2 && !g_trackpad.moved);
-          if (g_trackpad.dragging) {
-            g_trackpad.dragging = false;
-            pointer_from_host(*p, 0.0, 0.0, in.time_ns);
-            g_trackpad.last_tap_ns = 0;
-          } else if (tap) {
-            const uint32_t btn = g_trackpad.two_finger ? 2 : 1;
-            pointer_from_host(*p, 0.0, 0.0, in.time_ns, false, btn);
-            pointer_from_host(*p, 0.0, 0.0, in.time_ns);
-            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : when;
-          } else {
-            g_trackpad.last_tap_ns = 0;
-          }
-          g_trackpad.two_finger = false;
-        }
+      };
+      if (in.kind == hostlink::Input::kTouch && in.count > 0) {
+        for (uint32_t i = 0; i < in.count; ++i)
+          apply_trackpad(in.contacts[i].finger, in.contacts[i].phase, in.contacts[i].x, in.contacts[i].y);
+      } else {
+        apply_trackpad(in.a, in.b, in.x, in.y);
       }
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
