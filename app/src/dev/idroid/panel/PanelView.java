@@ -2125,6 +2125,34 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 fingerX, fingerY, touchMode != MacTouchMode.TOUCHSCREEN);
     }
 
+    private void send(long nanos, int finger, int phase, float px, float py) {
+        float u, v;
+        int q;
+        synchronized (lock) {
+            if (mac && externalHolder != null) {
+                int vw = getWidth(), vh = getHeight();
+                if (vw <= 0 || vh <= 0) return;
+                float panelAspect = screen.width() > 0 && screen.height() > 0
+                        ? screen.width() / screen.height() : defaultAspect;
+                u = clamp01(ExternalTrackpad.normalizeX(px, vw, vh, panelAspect));
+                v = clamp01(ExternalTrackpad.normalizeY(py, vw, vh, panelAspect));
+                q = 0;
+            } else {
+                float sw = screen.width(), sh = screen.height();
+                u = sw > 0f ? clamp01((px - screen.left) / sw) : 0.5f;
+                v = sh > 0f ? clamp01((py - screen.top) / sh) : 0.5f;
+                q = quarterTurns;
+            }
+        }
+        switch (q & 3) {
+            case 1:  fingerX[finger] = 1f - v; fingerY[finger] = u;      break;
+            case 2:  fingerX[finger] = 1f - u; fingerY[finger] = 1f - v; break;
+            case 3:  fingerX[finger] = v;      fingerY[finger] = 1f - u; break;
+            default: fingerX[finger] = u;      fingerY[finger] = v;      break;
+        }
+        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], touchMode != MacTouchMode.TOUCHSCREEN);
+    }
+
     // ---- Android's back ----
     //
     // iOS has no back key: its back is the swipe in from the left edge (a navigation stack

@@ -1408,7 +1408,7 @@ public final class MainActivity extends Activity {
                     if (!startLink.stopped() && !linkRetiring) homeReady.start();
                 }
             }
-            if (voiceOver != null && !startLink.stopped()) voiceOver.start();
+            if (voiceOver != null && !startLink.stopped() && !linkRetiring) voiceOver.start();
             panel.clearFailure(first || Kernel.started());
             if (first)
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
