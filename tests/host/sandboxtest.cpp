@@ -434,6 +434,63 @@ static void test_container_manager_auth() {
         !sb::may_manage_containers(501, false, false, app_a, "/usr/libexec/secinitd"));
 }
 
+static void test_macos_sip_protected_paths() {
+  check("XProtect.meta.plist under /Library/Apple is SIP-protected",
+        sb::is_macos_sip_protected_path(
+            "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Resources/XProtect.meta.plist"));
+  check("/Library/Apple itself is SIP-protected", sb::is_macos_sip_protected_path("/Library/Apple"));
+  check("/System/Volumes/Data/Library/Apple is SIP-protected",
+        sb::is_macos_sip_protected_path("/System/Volumes/Data/Library/Apple/System/Library/CoreServices/XProtect.bundle"));
+  check("/private/var/protected/xprotect is SIP-protected",
+        sb::is_macos_sip_protected_path("/private/var/protected/xprotect/XProtect.bundle"));
+  check("/var/protected/xprotect is SIP-protected",
+        sb::is_macos_sip_protected_path("/var/protected/xprotect/XProtect.bundle"));
+  check("/System/Volumes/Data/private/var/protected/xprotect is SIP-protected",
+        sb::is_macos_sip_protected_path("/System/Volumes/Data/private/var/protected/xprotect"));
+  check("/System/Volumes/Data/var/protected/xprotect is SIP-protected",
+        sb::is_macos_sip_protected_path("/System/Volumes/Data/var/protected/xprotect/XProtect.bundle"));
+  check("/Library/./Apple normalized is SIP-protected",
+        sb::is_macos_sip_protected_path("/Library/./Apple/XProtect.meta.plist"));
+  check("/Library/Preferences/../Apple traversal is SIP-protected",
+        sb::is_macos_sip_protected_path("/Library/Preferences/../Apple/XProtect.meta.plist"));
+  check("/System/Volumes/Data//Library/Apple/ is SIP-protected",
+        sb::is_macos_sip_protected_path("/System/Volumes/Data//Library/Apple/"));
+  check("/private/var/protected/other is not SIP-protected",
+        !sb::is_macos_sip_protected_path("/private/var/protected/other"));
+  check("/Library/ApplePie sibling is not SIP-protected", !sb::is_macos_sip_protected_path("/Library/ApplePie"));
+  check("/Library/Preferences is not SIP-protected", !sb::is_macos_sip_protected_path("/Library/Preferences"));
+  check("/Users/darwin/Downloads is not SIP-protected",
+        !sb::is_macos_sip_protected_path("/Users/darwin/Downloads/zoomusInstallerFull.pkg"));
+  check("/Applications is not SIP-protected", !sb::is_macos_sip_protected_path("/Applications/zoom.us.app"));
+  check("SIP write denied on macOS",
+        sb::should_deny_macos_sip_write(true, "/Library/Apple/System/Library/CoreServices/XProtect.bundle", true));
+  check("SIP read allowed on macOS",
+        !sb::should_deny_macos_sip_write(true, "/Library/Apple/System/Library/CoreServices/XProtect.bundle", false));
+  check("SIP write not denied off macOS",
+        !sb::should_deny_macos_sip_write(false, "/Library/Apple/System/Library/CoreServices/XProtect.bundle", true));
+}
+
+static void test_approval_policy_query() {
+  check("approval query 0x10000001 cap=128",
+        sb::is_approval_policy_query(0x10000001ull, 0x1000, 0x2000, 128));
+  check("approval query 0x10000000 cap=1",
+        sb::is_approval_policy_query(0x10000000ull, 0x1000, 0x2000, 1));
+  check("approval query 0x10000000 cap=4096",
+        sb::is_approval_policy_query(0x10000000ull, 0x1000, 0x2000, 4096));
+  check("approval query missing flag 0",
+        !sb::is_approval_policy_query(0, 0x1000, 0x2000, 128));
+  check("approval query missing flag 1",
+        !sb::is_approval_policy_query(1, 0x1000, 0x2000, 128));
+  check("approval query null buf",
+        !sb::is_approval_policy_query(0x10000001ull, 0, 0x2000, 128));
+  check("approval query null len",
+        !sb::is_approval_policy_query(0x10000001ull, 0x1000, 0, 128));
+  check("approval query cap=0",
+        !sb::is_approval_policy_query(0x10000001ull, 0x1000, 0x2000, 0));
+  check("approval query cap=4097",
+        !sb::is_approval_policy_query(0x10000001ull, 0x1000, 0x2000, 4097));
+}
+
 int main() {
   auto cls = [](const char* c) { return sb::sandbox_profile_class(c, strlen(c)); };
   check("Shortcuts profile vault class", cls("shortcuts_sandbox_profile"));
@@ -447,6 +504,8 @@ int main() {
   test_paths_and_containers();
   test_extension_table_and_policy();
   test_container_manager_auth();
+  test_macos_sip_protected_paths();
+  test_approval_policy_query();
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }

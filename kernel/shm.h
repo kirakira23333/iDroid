@@ -28,14 +28,15 @@ T* make(size_t count = 1) { return static_cast<T*>(alloc(sizeof(T) * count)); }
 // A futex lock that works across processes (shared, not private, futexes). The word
 // holds the owner's thread id: if a process dies holding the lock (SIGKILL from launchd,
 // a crash inside the kernel), a locker that has waited a while finds the owner gone and
-// takes it. (Not Linux's robust futex list: Android's seccomp filter for app processes
-// rejects set_robust_list.)
+// takes it. The upper half of the word is when that thread read its id, which tells it from
+// a later thread given the same id. (Not Linux's robust futex list: Android's seccomp
+// filter for app processes rejects set_robust_list.)
 class Lock {
  public:
   void lock();
   void unlock();
 
-  std::atomic<uint32_t> s_{0};
+  std::atomic<uint64_t> s_{0};
 };
 
 struct Hold {
@@ -51,6 +52,10 @@ struct Hold {
 // a shm::Lock to finish and park on unlock, so _exit() does not abandon shared locks
 // mid-critical-section.
 void quiesce_others();
+
+// Waits for a signal with the thread's own mask. Not pause(): the NDK's opens every signal while
+// it waits, so one that all of the program's threads block would end the process there.
+void wait_for_signal();
 // Clears process-local quiesce state in a forked child before it takes any shm::Lock.
 void reset_after_fork();
 // Invalidates the calling thread's cached TID (used around CLONE_VM|CLONE_VFORK helpers).

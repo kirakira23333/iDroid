@@ -105,7 +105,7 @@ final class Installer {
 
     static void recover(Context c) {
         Device device = Device.current(c);
-        if (!device.ios()) return;
+        if (!device.supportsIpa()) return;
         File home = device.home(c);
         run(home, () -> {
             try { new InstallJobs(home).recover(); }
@@ -119,7 +119,7 @@ final class Installer {
         Context app = activity.getApplicationContext();
         // 固定选择时的系统目录。排队期间切换设备不会把安装包投递给另一个系统。
         Device device = Device.current(app);
-        if (!device.ios()) return;
+        if (!device.supportsIpa()) return;
         File home = device.home(app);
         ClipData clip = intent.getClipData();
         run(home, () -> {
@@ -714,7 +714,7 @@ final class Installer {
     }
 
     static boolean quickAction(Context c, byte command) {
-        return signal(new File(Device.PHONE.home(c), "quick-actions.fifo"), command);
+        return signal(new File(Device.current(c).home(c), "quick-actions.fifo"), command);
     }
 
     static boolean checkNetwork(Context c, Device device) {

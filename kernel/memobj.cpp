@@ -2,6 +2,8 @@
 
 #include "memobj.h"
 
+#include "gpu.h"
+
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -711,6 +713,38 @@ void reclaim_dead_remote() {
   }
 }
 
+// Makes the code in a new mapping of [addr, addr + len) visible to instruction fetch. Only in the
+// pages that are in memory: a cache maintenance instruction faults a page in like a load, which for
+// shared memory allocates it, and WebKit maps its 512 MB of JIT memory a second time before there
+// is any code in it. The host does the same for a page brought in later, as it maps it executable.
+void clear_code_cache(uint64_t addr, uint64_t len) {
+  static const bool host_pages = sysconf(_SC_PAGESIZE) == static_cast<long>(kHostPage);
+  unsigned char in[1024];
+  const uint64_t end = addr + len;
+  uint64_t run = addr;  // [run, at): in memory, and still to do
+  uint64_t at = addr;
+  const auto flush = [&] {
+    if (run < at) __builtin___clear_cache(reinterpret_cast<char*>(run), reinterpret_cast<char*>(at));
+  };
+  while (at < end) {
+    const uint64_t n = std::min<uint64_t>(end - at, sizeof in * kHostPage);
+    const bool known = host_pages && !(at & (kHostPage - 1)) && ::mincore(reinterpret_cast<void*>(at), n, in) == 0;
+    if (!known) {
+      at += n;
+      continue;
+    }
+    for (uint64_t k = 0; k < n; k += kHostPage) {
+      const uint64_t page = std::min(kHostPage, n - k);
+      if (!(in[k / kHostPage] & 1)) {
+        flush();
+        run = at + page;
+      }
+      at += page;
+    }
+  }
+  flush();
+}
+
 // Read and protect the complete snapshot before touching the destination.
 int stage_private_from_fd(int fd, uint64_t len, uint64_t offset, int prot, void** out) {
   void* staging = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -789,7 +823,7 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
   if (r != MAP_FAILED) {
     close(fd);
     if (prot & PROT_EXEC)
-      __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+      clear_code_cache(addr, len);
     vm::mark(addr, len, true);
     bump_maps_gen(addr, addr + len);
     return true;
@@ -1123,8 +1157,10 @@ int classify_copy_target(uint64_t dst, uint64_t size, CopyTarget* target, int* p
     visit_maps(dst, [&](uint64_t lo, uint64_t hi, uint64_t, int host_prot, bool shared, const char*) {
       if (lo > addr) return false;
       const uint64_t next = std::min(hi, end);
-      // A CoW snapshot keeps its pages read-only until they are written.
-      const bool writable = (host_prot & PROT_WRITE) || writable_cow_range(addr, next);
+      // A CoW snapshot or actively watched GPU Shared pool mapping keeps its host pages
+      // read-only until written while remaining logically writable.
+      const bool writable = (host_prot & PROT_WRITE) || writable_cow_range(addr, next) ||
+                            gpu::is_watched_writable(addr, next);
       if (!writable) {
         denied = addr;
         kr = mapping_access_failure(addr, host_prot);
@@ -1259,6 +1295,17 @@ int zero_refused_at(uint64_t addr) {
   return kr ? kr : kKernInvalidAddress;  // writable, and past the end of what it maps
 }
 
+// Shared anonymous memory (MAP_JIT's too) gives its pages back and reads as zeroes through every
+// mapping of it. WebKit asks that of its whole 512 MB of JIT memory as it starts: written over,
+// all of it would stay in memory. Not for a memfd, whose pages the GPU's host may hold.
+bool give_back_shared(uint64_t lo, uint64_t hi, const char* path) {
+  while (*path == ' ') ++path;
+  if (strncmp(path, "/dev/zero", 9)) return false;
+  for (uint64_t at = lo; at < hi; at += kHostPage)
+    if (!can_store(at)) return false;
+  return madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_REMOVE) == 0;
+}
+
 // zero() for the writable pages [lo, hi) of whatever mappings are there, in order: each is
 // written over, up to the first that is not to be zeroed.
 int zero_mappings(uint64_t lo, uint64_t hi) {
@@ -1268,6 +1315,7 @@ int zero_mappings(uint64_t lo, uint64_t hi) {
   visit_maps(lo, [&](uint64_t map_lo, uint64_t map_hi, uint64_t, int prot, bool shared, const char* path) {
     kr = map_lo > at ? kKernInvalidAddress : zero_refusal(at, prot, shared, path);
     const uint64_t end = std::min(map_hi, hi);
+    if (!kr && shared && give_back_shared(at, end, path)) at = end;
     while (!kr && at < end) {
       const uint64_t n = std::min(vm::round_down(at) + vm::kPage, end) - at;
       // All of the guest page or none of it: what it maps may end inside.
@@ -1325,12 +1373,19 @@ int copy_bytes(uint64_t src, uint64_t size, uint64_t dst, bool dst_checked) {
 bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
   if (orig_prot & PROT_EXEC) return false;
   LocalGuard lg;
-  remove_overlap_locked(addr, addr + len);
-  LocalMap m{addr, addr + len, 0, 0, orig_prot, true, false, true};
+  const uint64_t end = addr + len;
+  // Never replace an existing CoW guard or snapshot record: a concurrent or fallback caller
+  // reading host /proc/self/maps sees PROT_READ and would clobber orig_prot (dropping PROT_WRITE
+  // permanently), or steal another thread's in-flight guard before commit/abort.
+  for (int i = 0; i < g_local_used; ++i) {
+    if (g_local[i].cow_ro && g_local[i].lo < end && g_local[i].hi > addr) return false;
+  }
+  remove_overlap_locked(addr, end);
+  LocalMap m{addr, end, 0, 0, orig_prot, true, false, true};
   if (!insert_slot_locked(m)) return false;
   if (orig_prot & PROT_WRITE) {
     if (mprotect(reinterpret_cast<void*>(addr), len, orig_prot & ~PROT_WRITE) != 0) {
-      remove_overlap_locked(addr, addr + len);
+      remove_overlap_locked(addr, end);
       return false;
     }
   }
@@ -1913,10 +1968,11 @@ bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
 }
 
 bool prepare_write(uint64_t addr, uint64_t len) {
-  if (!len || g_cow_count.load(std::memory_order_relaxed) == 0) return false;
+  if (!len) return false;
+  bool changed = gpu::prepare_write(addr, len);
+  if (g_cow_count.load(std::memory_order_relaxed) == 0) return changed;
   uint64_t hi = addr + len;
-  if (hi < addr) return false;
-  bool changed = false;
+  if (hi < addr) return changed;
   LocalGuard lg;
   for (int i = g_local_used - 1; i >= 0; --i) {
     LocalMap& m = g_local[i];
@@ -1942,6 +1998,7 @@ void note_fresh(uint64_t addr, uint64_t len) { g_fresh.add(addr, addr + vm::roun
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
+  gpu::on_unmap(addr, len);
   bump_maps_gen(addr, addr + len);
   g_regions.forget(addr, addr + len);
   g_fresh.forget(addr, addr + len);
@@ -2020,6 +2077,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
+  gpu::on_protect(addr, len, new_prot);
   bump_maps_gen();
   g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   g_fresh.forget(addr, addr + len);
@@ -2105,6 +2163,8 @@ void reset_lock_after_fork() {
 }
 
 int logical_prot(uint64_t addr, int host_prot) {
+  if (!(host_prot & PROT_WRITE) && gpu::is_watched_writable(addr, addr + 1))
+    host_prot |= PROT_WRITE;
   if (g_cow_count.load(std::memory_order_relaxed) == 0) return host_prot;
   LocalGuard lg;
   for (int i = 0; i < g_local_used; ++i) {
@@ -2115,6 +2175,7 @@ int logical_prot(uint64_t addr, int host_prot) {
 }
 
 bool uniform_logical_prot(uint64_t lo, uint64_t hi, int host_prot, int* out_prot) {
+  if (!(host_prot & PROT_WRITE) && gpu::is_watched_writable(lo, hi)) host_prot |= PROT_WRITE;
   if (g_cow_count.load(std::memory_order_relaxed) == 0) {
     *out_prot = host_prot;
     return true;
@@ -2169,6 +2230,11 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   if (size < kCowMinSize || ((src | dst | size) & (vm::kPage - 1)) ||
       (src < dst + size && dst < src + size))
     return copy_bytes(src, size, dst, /*dst_checked=*/false);
+
+  // Restore writability on any watch-protected GPU Shared pool pages before classifying the
+  // destination, otherwise classify_copy_target sees PROT_READ and fails with
+  // KERN_PROTECTION_FAILURE.
+  gpu::prepare_write(dst, size);
 
   CopyTarget target;
   int dst_prot;
@@ -2533,7 +2599,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
           }
           mapped_any = true;
           if (s.prot & PROT_EXEC) {
-            __builtin___clear_cache(reinterpret_cast<char*>(s.lo), reinterpret_cast<char*>(s.hi));
+            clear_code_cache(s.lo, s.hi - s.lo);
           }
         }
         if (!map_error) {
@@ -2707,7 +2773,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   }
   close(fd);
   if (prot & PROT_EXEC)
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    clear_code_cache(addr, len);
   bump_maps_gen(addr, addr + len);
   *addr_io = addr;
   ILOG(kVm, "map memory entry %llu (file %d+%#llx) at %#llx+%#llx", (unsigned long long)index, file_id,
@@ -2926,7 +2992,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     }
   }
   if (dst_prot & PROT_EXEC)
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    clear_code_cache(addr, len);
   if (!shared) bump_maps_gen();
   *addr_io = addr + off_in_page;
   *cur = dst_prot;

@@ -78,6 +78,7 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
     const uint64_t bad_vector = !(options & 1) ? MACH_RCV_INVALID_ARGUMENTS
                                 : n            ? ipc::MACH_SEND_INVALID_DATA
                                                : ipc::MACH_SEND_MSG_TOO_SMALL;
+    if (n == 0) return bad_vector;
     uint64_t v0[3];
     if (!copy_in(v0, a[0], 24)) return bad_vector;
     m.buf = v0[0];
@@ -86,8 +87,10 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
     if (n > 1) {
       uint64_t v1[3];
       if (!copy_in(v1, a[0] + 24, 24)) return bad_vector;
-      aux_rcv = v1[1] ? v1[1] : v1[0];
-      if (static_cast<uint32_t>(v1[2] >> 32) < 8) aux_rcv = 0;
+      if ((options & 2) && nrcv > 1) {
+        aux_rcv = v1[1] ? v1[1] : v1[0];
+        if (static_cast<uint32_t>(v1[2] >> 32) < 8) aux_rcv = 0;
+      }
     }
     if (v0[1]) {
       // A separate receive address: send from data, receive there.
@@ -388,7 +391,8 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       // this kernel keeps one, the bank attribute's persona: how a thread acts as another
       // persona (libdispatch asks the adopted voucher for it). A voucher without a bank
       // attribute is the null voucher, which every client takes for "nothing to carry".
-      // Vouchers do not travel in messages here (msgh_voucher_port is not carried).
+      // Vouchers travel across Mach IPC via msgh_voucher_port when the receiver passes
+      // MACH_RCV_VOUCHER.
       // Recipes: {u32 key, command, previous_voucher, content_size; content}.
       constexpr uint32_t kKeyAll = ~0u, kKeyBank = 3, kCopy = 1, kRemove = 2, kSendPreprocess = 5, kRedeem = 10,
                          kBankCreate = 610, kModifyPersona = 611;

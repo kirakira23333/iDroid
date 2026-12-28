@@ -108,6 +108,44 @@ final class PhoneDisplay {
         return fillTall || ratio <= 21f / 9;
     }
 
+    /**
+     * The camera hole in the middle of the panel's top edge as "centre,width,height" in the
+     * guest's points, the centre from the top; or null: there is none, or a picture of this shape
+     * does not reach the panel's top edge. The hole and the panel are in the same pixels, turned
+     * by `turns` quarters (Display.getRotation); `navigation` of them at the panel's bottom edge
+     * are Android's bar. A hole that reaches the edge is a drop, or reported up to it: the
+     * camera is the round end of it.
+     */
+    static String cameraHole(int width, int height, int scale, int navigation, int turns,
+            int panelWidth, int panelHeight, float left, float top, float right, float bottom) {
+        if (turns > 0) {
+            return cameraHole(width, height, scale, navigation, turns - 1, panelHeight, panelWidth,
+                    panelHeight - bottom, left, panelHeight - top, right);
+        }
+        if (width <= 0 || height <= 0 || scale <= 0 || panelWidth <= 0 || panelHeight <= panelWidth) return null;
+        // PanelView fits the picture into the area above the bar, in the middle of it.
+        int area = panelHeight - navigation;
+        if (area <= 0) return null;
+        float ratio = Math.min((float) panelWidth / width, (float) area / height);
+        float point = scale * ratio;
+        // Heights are even in points: up to two of them stay black; a phone above a navigation bar
+        // may leave at most the same seam on the sides. Pillarboxed tablets and foldables stay stock.
+        if (area - height * ratio > 2 * point || panelWidth - width * ratio > 2 * point) return null;
+        float across = right - left;
+        if (top <= 0) top = bottom - across;
+        float centrePt = (top + bottom) / 2 / point;
+        float heightPt = (bottom - top) / point;
+        // Reject cutouts whose padded island (max(28 pt content min, holeHeight + 4 pt)) cannot fit
+        // with a 2 pt top margin below the display edge, or whose height exceeds stock 36.67 pt (#5128).
+        if (top <= 0 || across <= 0 || across > panelWidth * 0.3f || bottom <= top
+                || heightPt > 36.67f || Math.max(28f, heightPt + 4f) > 2f * (centrePt - 2f)
+                || bottom > panelHeight * 0.08f
+                // The guest puts the island in the middle: it still covers a hole two points off.
+                || Math.abs((left + right) / 2 - panelWidth / 2f) > 2 * point) return null;
+        return String.format(java.util.Locale.ROOT, "%.2f,%.2f,%.2f",
+                centrePt, across / point, heightPt);
+    }
+
     String spec() { return mode() + "@" + scale; }
 
     /** Below the stock aspect the kernel cannot reduce the guest height any further.
@@ -159,6 +197,11 @@ final class PhoneDisplay {
             }
         }
         return found;
+    }
+
+    /** Whether args gives the screen's size as --panel, which leaves no PhoneDisplay to know it by. */
+    static boolean panel(java.util.List<String> args) {
+        return scan(args).panel;
     }
 
     /** Whether args carries a real --phone-display option before the guest executable. */
